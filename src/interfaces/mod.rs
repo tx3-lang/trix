@@ -16,6 +16,7 @@
 //!     ├── main.tx3       (application/tx3 layer — informative)
 //!     ├── main.tii       (application/tii+json layer — normative)
 //!     ├── README.md      (text/markdown layer, optional — informative)
+//!     ├── SKILL.md       (application/tx3-skill+markdown layer, optional)
 //!     └── metadata.json  (ProtocolManifest)
 //!
 //! Each consuming command calls `restore_all` first — a no-op when the cache
@@ -26,6 +27,7 @@ pub mod manifest;
 pub mod oci;
 pub mod repository;
 pub mod resolve;
+pub mod skill;
 
 pub use attestation::{VerificationFacts, verify_registry_attestation, verify_sigstore_bundle};
 pub use manifest::{ProtocolManifest, VerificationTier};
@@ -76,6 +78,7 @@ pub enum TrustViolation {
 pub const CACHE_SOURCE_FILE: &str = "main.tx3";
 pub const CACHE_TII_FILE: &str = "main.tii";
 pub const CACHE_README_FILE: &str = "README.md";
+pub const CACHE_SKILL_FILE: &str = "SKILL.md";
 pub const CACHE_MANIFEST_FILE: &str = "metadata.json";
 
 pub struct CachePaths {
@@ -83,6 +86,7 @@ pub struct CachePaths {
     pub source: PathBuf,
     pub tii: PathBuf,
     pub readme: PathBuf,
+    pub skill: PathBuf,
     pub manifest: PathBuf,
 }
 
@@ -112,6 +116,7 @@ pub fn cache_paths(entry: &InterfaceEntry) -> Result<CachePaths> {
         source: root.join(CACHE_SOURCE_FILE),
         tii: root.join(CACHE_TII_FILE),
         readme: root.join(CACHE_README_FILE),
+        skill: root.join(CACHE_SKILL_FILE),
         manifest: root.join(CACHE_MANIFEST_FILE),
         root,
     })
@@ -280,6 +285,11 @@ fn write_cache(
         std::fs::write(&paths.readme, readme_bytes).into_diagnostic()?;
     } else if paths.readme.exists() {
         std::fs::remove_file(&paths.readme).into_diagnostic()?;
+    }
+    if let Some(skill_bytes) = &pulled.skill {
+        std::fs::write(&paths.skill, skill_bytes).into_diagnostic()?;
+    } else if paths.skill.exists() {
+        std::fs::remove_file(&paths.skill).into_diagnostic()?;
     }
     let manifest = ProtocolManifest {
         scope: scope.to_string(),
@@ -493,7 +503,7 @@ fn pin_version(request: &ProtocolRef, metadata: &oci::ImageMetadata) -> Result<S
     ))
 }
 
-fn discover_transactions(tii_bytes: &[u8]) -> Vec<String> {
+pub(crate) fn discover_transactions(tii_bytes: &[u8]) -> Vec<String> {
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(tii_bytes) else {
         return Vec::new();
     };
@@ -711,8 +721,32 @@ mod tests {
             source: dir.join(CACHE_SOURCE_FILE),
             tii: dir.join(CACHE_TII_FILE),
             readme: dir.join(CACHE_README_FILE),
+            skill: dir.join(CACHE_SKILL_FILE),
             manifest: dir.join(CACHE_MANIFEST_FILE),
         }
+    }
+
+    #[test]
+    fn write_cache_stores_the_skill_and_removes_a_stale_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let mut pulled = oci::PulledArtifact {
+            source: b"// source".to_vec(),
+            tii: br#"{"transactions":{}}"#.to_vec(),
+            readme: None,
+            skill: Some(b"---\nname: widget\n---\n".to_vec()),
+            metadata: oci::ImageMetadata::default(),
+            digest: "sha256:abc".into(),
+        };
+        write_cache(&paths, &pulled, &entry(None)).unwrap();
+        assert_eq!(
+            std::fs::read(&paths.skill).unwrap(),
+            pulled.skill.clone().unwrap()
+        );
+
+        pulled.skill = None;
+        write_cache(&paths, &pulled, &entry(None)).unwrap();
+        assert!(!paths.skill.exists());
     }
 
     /// Write a fully consistent cache for the `entry()` fixture into `dir`.

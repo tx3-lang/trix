@@ -105,6 +105,7 @@ fn consumer_default_config() -> RootConfig {
             main: "main.tx3".into(),
             readme: None,
             logo: None,
+            skill: None,
             repository: None,
         },
         ledger: LedgerConfig {
@@ -147,6 +148,7 @@ fn default_config() -> RootConfig {
             main: "main.tx3".into(),
             readme: None,
             logo: None,
+            skill: None,
             repository: None,
         },
         ledger: LedgerConfig {
@@ -196,6 +198,7 @@ fn inquire_config(initial: &RootConfig) -> miette::Result<RootConfig> {
             main: "main.tx3".into(),
             readme: None,
             logo: None,
+            skill: None,
             repository: None,
         },
         codegen: generate_bindings

@@ -19,6 +19,13 @@ pub struct ProtocolConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo: Option<PathBuf>,
 
+    /// Optional path to the protocol's consumption skill (relative to
+    /// `trix.toml`). When set, `trix publish` validates it and attaches it as
+    /// an `application/tx3-skill+markdown` OCI layer. See
+    /// `design/006-protocol-skills.md` for the publisher contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<PathBuf>,
+
     /// Repository URL that owns this protocol (e.g.
     /// `https://github.com/acme/widget`). Required at publish time; the
     /// owner segment must equal `scope`. Surfaces as

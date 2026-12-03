@@ -27,9 +27,10 @@ artifact trix consumes is literally the TII — the Transaction Invoke
 ### Normative vs. informative
 
 The **normative** artifact of an interface is its published TII (`main.tii`).
-That is the only part any command consumes. The cached `main.tx3` and
-`README.md` are kept purely as human-readable references — **informative,
-never compiled or otherwise treated as authoritative**. No command parses,
+That is the only part any command consumes. The cached `main.tx3`,
+`README.md` and `SKILL.md` are kept purely as references for people and
+assistants — **informative, never compiled or otherwise treated as
+authoritative**. No command parses,
 analyzes, or lowers a cached `.tx3`; even `inspect tir` recovers IR from the
 TII (it carries the encoded TIR per transaction), not from source.
 
@@ -225,6 +226,7 @@ project-local under `.tx3/` (gitignored, toolchain-owned):
     ├── main.tx3       (application/tx3 layer — informative)
     ├── main.tii       (application/tii+json layer — normative)
     ├── README.md      (text/markdown layer, optional — informative)
+    ├── SKILL.md       (application/tx3-skill+markdown layer, optional — see 006)
     └── metadata.json  (ProtocolManifest: scope/name/version/digest/…)
 ```
 
