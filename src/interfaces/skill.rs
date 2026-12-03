@@ -288,4 +288,17 @@ mod tests {
             "required for 'swap', which the protocol's TII does not define",
         );
     }
+
+    #[test]
+    fn rejects_an_unreadable_file_naming_it() {
+        let path = std::env::temp_dir()
+            .join("trix-skill-test-missing")
+            .join("SKILL.md");
+        let err = load(&path, &txs()).unwrap_err().to_string();
+        assert!(
+            err.contains(&path.display().to_string()),
+            "path missing in: {err}"
+        );
+        assert!(err.contains("cannot be read"), "rule missing in: {err}");
+    }
 }
