@@ -13,10 +13,15 @@ pub const PROTOCOL_MEDIA_TYPE: &str = "application/tx3";
 pub const TII_MEDIA_TYPE: &str = "application/tii+json";
 pub const MARKDOWN_MEDIA_TYPE: &str = "text/markdown";
 pub const LOGO_PNG_MEDIA_TYPE: &str = "image/png";
+pub const SKILL_MEDIA_TYPE: &str = "application/tx3-skill+markdown";
 
 /// Maximum encoded logo size accepted by `trix publish`. See
 /// `design/005-protocol-logos.md`.
 pub const LOGO_MAX_BYTES: usize = 256 * 1024;
+
+/// Maximum consumption-skill size accepted by `trix publish`. See
+/// `design/006-protocol-skills.md`.
+pub const SKILL_MAX_BYTES: usize = 256 * 1024;
 
 /// PNG file signature (8 bytes). Validated at publish time so we never
 /// attach a layer whose declared media type lies about its bytes.
@@ -127,77 +132,198 @@ pub struct PulledArtifact {
     pub source: Vec<u8>,
     pub tii: Vec<u8>,
     pub readme: Option<Vec<u8>>,
+    pub skill: Option<Vec<u8>>,
     pub metadata: ImageMetadata,
     /// Manifest digest as returned by the registry. Stored in trix.toml as
     /// the lockfile-style hash.
     pub digest: String,
 }
 
-/// Anonymous pull of a tx3 protocol image. Validates that the required
-/// layers are present and returns owned bytes.
+/// Where the blobs of a manifest come from: the registry in [`pull`], a
+/// fixture in tests.
+trait BlobSource {
+    async fn blob(&self, descriptor: &oci_client::manifest::OciDescriptor) -> Result<Vec<u8>>;
+}
+
+struct RegistryBlobs<'a> {
+    client: &'a oci_client::Client,
+    reference: &'a oci_client::Reference,
+}
+
+impl BlobSource for RegistryBlobs<'_> {
+    async fn blob(&self, descriptor: &oci_client::manifest::OciDescriptor) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.client
+            .pull_blob(self.reference, descriptor, &mut out)
+            .await
+            .into_diagnostic()?;
+        Ok(out)
+    }
+}
+
+/// Anonymous pull of a tx3 protocol image. Pulls the manifest, then only the
+/// blobs of the layers trix knows, so a layer type added by a newer publisher
+/// never breaks the pull.
 pub async fn pull(
     client: &oci_client::Client,
     reference: &oci_client::Reference,
 ) -> Result<PulledArtifact> {
-    let accepted = vec![
-        PROTOCOL_MEDIA_TYPE,
-        TII_MEDIA_TYPE,
-        MARKDOWN_MEDIA_TYPE,
-        LOGO_PNG_MEDIA_TYPE,
-    ];
-    let image = client
-        .pull(
-            reference,
-            &oci_client::secrets::RegistryAuth::Anonymous,
-            accepted,
-        )
+    let (manifest, digest) = client
+        .pull_image_manifest(reference, &oci_client::secrets::RegistryAuth::Anonymous)
         .await
         .into_diagnostic()?;
+    read_artifact(&manifest, digest, &RegistryBlobs { client, reference }).await
+}
 
-    let mut source: Option<Vec<u8>> = None;
-    let mut tii: Option<Vec<u8>> = None;
-    let mut readme: Option<Vec<u8>> = None;
-    // Move the layer bytes out rather than cloning — layers can be large and
-    // `image` is owned here.
-    for mut layer in image.layers {
-        match layer.media_type.as_str() {
-            PROTOCOL_MEDIA_TYPE => source = Some(std::mem::take(&mut layer.data)),
-            TII_MEDIA_TYPE => tii = Some(std::mem::take(&mut layer.data)),
-            MARKDOWN_MEDIA_TYPE => readme = Some(std::mem::take(&mut layer.data)),
-            _ => {}
+async fn read_artifact(
+    manifest: &oci_client::manifest::OciImageManifest,
+    digest: String,
+    blobs: &impl BlobSource,
+) -> Result<PulledArtifact> {
+    // The first layer of each known media type wins; others are never fetched.
+    let layer = |media_type: &str| manifest.layers.iter().find(|l| l.media_type == media_type);
+    let fetch = async |descriptor: &oci_client::manifest::OciDescriptor| -> Result<Vec<u8>> {
+        let data = blobs.blob(descriptor).await?;
+        verify_digest(&data, &descriptor.digest)?;
+        Ok(data)
+    };
+    let fetch_optional = async |media_type: &str| -> Result<Option<Vec<u8>>> {
+        match layer(media_type) {
+            Some(descriptor) => Ok(Some(fetch(descriptor).await?)),
+            None => Ok(None),
         }
-    }
-    let Some(source) = source else {
+    };
+
+    let Some(source) = fetch_optional(PROTOCOL_MEDIA_TYPE).await? else {
         return Err(miette::miette!(
             "published artifact is malformed — missing application/tx3 layer"
         ));
     };
-    let Some(tii) = tii else {
+    let Some(tii) = fetch_optional(TII_MEDIA_TYPE).await? else {
         return Err(miette::miette!(
             "published artifact is malformed — missing application/tii+json layer"
         ));
     };
+    let readme = fetch_optional(MARKDOWN_MEDIA_TYPE).await?;
+    let skill = fetch_optional(SKILL_MEDIA_TYPE).await?;
 
-    let metadata: ImageMetadata = serde_json::from_slice(&image.config.data)
-        .into_diagnostic()
+    let config = fetch(&manifest.config).await?;
+    let metadata: ImageMetadata = serde_json::from_slice(&config)
         .map_err(|e| miette::miette!("malformed OCI image config: {e}"))?;
-
-    let digest = image
-        .digest
-        .ok_or_else(|| miette::miette!("OCI registry did not return a manifest digest"))?;
 
     Ok(PulledArtifact {
         source,
         tii,
         readme,
+        skill,
         metadata,
         digest,
     })
 }
 
+/// Checks `data` against a `sha256:<hex>` descriptor digest.
+fn verify_digest(data: &[u8], expected: &str) -> Result<()> {
+    let Some(hex_digest) = expected.strip_prefix("sha256:") else {
+        return Err(miette::miette!(
+            "unsupported blob digest '{expected}': only sha256 is accepted"
+        ));
+    };
+    let actual = hex::encode(cryptoxide::hashing::sha256(data));
+    if !actual.eq_ignore_ascii_case(hex_digest) {
+        return Err(miette::miette!(
+            "blob digest mismatch: expected '{expected}', got 'sha256:{actual}'"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves blobs from `tests/fixtures/oci-skill/blobs/<hex>`.
+    struct FixtureBlobs(std::path::PathBuf);
+
+    impl BlobSource for FixtureBlobs {
+        async fn blob(&self, d: &oci_client::manifest::OciDescriptor) -> Result<Vec<u8>> {
+            let hex = d.digest.trim_start_matches("sha256:");
+            std::fs::read(self.0.join("blobs").join(hex)).into_diagnostic()
+        }
+    }
+
+    fn fixture() -> (oci_client::manifest::OciImageManifest, FixtureBlobs) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/oci-skill");
+        let manifest = std::fs::read(dir.join("manifest.json")).unwrap();
+        (
+            serde_json::from_slice(&manifest).unwrap(),
+            FixtureBlobs(dir),
+        )
+    }
+
+    fn read(
+        manifest: &oci_client::manifest::OciImageManifest,
+        blobs: &FixtureBlobs,
+    ) -> Result<PulledArtifact> {
+        futures::executor::block_on(read_artifact(manifest, "sha256:manifest".into(), blobs))
+    }
+
+    #[test]
+    fn pull_ignores_unknown_layers_and_returns_the_skill() {
+        let (manifest, blobs) = fixture();
+        assert!(
+            manifest
+                .layers
+                .iter()
+                .any(|l| l.media_type == "application/x-unknown")
+        );
+        let pulled = read(&manifest, &blobs).unwrap();
+        assert_eq!(pulled.source, b"party Sender;\n");
+        assert!(pulled.readme.is_none());
+        let skill = String::from_utf8(pulled.skill.unwrap()).unwrap();
+        assert!(skill.starts_with("---\nname: widget\n"), "{skill}");
+        assert_eq!(pulled.metadata.name, "widget");
+        assert_eq!(pulled.digest, "sha256:manifest");
+    }
+
+    #[test]
+    fn pull_without_a_skill_layer_returns_none() {
+        let (mut manifest, blobs) = fixture();
+        manifest.layers.retain(|l| l.media_type != SKILL_MEDIA_TYPE);
+        assert!(read(&manifest, &blobs).unwrap().skill.is_none());
+    }
+
+    #[test]
+    fn pull_rejects_a_blob_that_does_not_match_its_digest() {
+        /// Answers the TII descriptor with the bytes of another blob.
+        struct Tampered(FixtureBlobs);
+        impl BlobSource for Tampered {
+            async fn blob(&self, d: &oci_client::manifest::OciDescriptor) -> Result<Vec<u8>> {
+                if d.media_type == TII_MEDIA_TYPE {
+                    return Ok(b"{}".to_vec());
+                }
+                self.0.blob(d).await
+            }
+        }
+        let (manifest, blobs) = fixture();
+        let err =
+            futures::executor::block_on(read_artifact(&manifest, "d".into(), &Tampered(blobs)))
+                .err()
+                .unwrap();
+        assert!(err.to_string().contains("blob digest mismatch"), "{err}");
+    }
+
+    #[test]
+    fn pull_keeps_the_missing_layer_errors() {
+        for (media_type, message) in [
+            (PROTOCOL_MEDIA_TYPE, "missing application/tx3 layer"),
+            (TII_MEDIA_TYPE, "missing application/tii+json layer"),
+        ] {
+            let (mut manifest, blobs) = fixture();
+            manifest.layers.retain(|l| l.media_type != media_type);
+            let err = read(&manifest, &blobs).err().unwrap();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
 
     #[test]
     fn config_blob_carries_oci_created_for_version_ordering() {

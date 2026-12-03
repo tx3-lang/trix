@@ -1,7 +1,7 @@
 use crate::config::RootConfig;
 use crate::interfaces::oci::{
     self, ImageMetadata, LOGO_MAX_BYTES, LOGO_PNG_MEDIA_TYPE, MARKDOWN_MEDIA_TYPE, PNG_MAGIC,
-    PROTOCOL_MEDIA_TYPE, TII_MEDIA_TYPE,
+    PROTOCOL_MEDIA_TYPE, SKILL_MEDIA_TYPE, TII_MEDIA_TYPE,
 };
 use crate::interfaces::repository::RepositoryUrl;
 use crate::refs::ProtocolRef;
@@ -76,6 +76,17 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
     let tii_path = crate::builder::build_tii(config)?;
     let tii_content = std::fs::read_to_string(&tii_path).into_diagnostic()?;
 
+    // Validated up front, like the logo, so a bad skill fails before any push.
+    let skill = match config.protocol.skill.as_deref() {
+        Some(path) => {
+            let transactions = crate::interfaces::discover_transactions(tii_content.as_bytes())
+                .into_iter()
+                .collect();
+            Some(crate::interfaces::skill::load(path, &transactions)?)
+        }
+        None => None,
+    };
+
     let mut image_layers = vec![oci_client::client::ImageLayer::new(
         protocol.as_bytes().to_vec(),
         PROTOCOL_MEDIA_TYPE.to_string(),
@@ -122,6 +133,14 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
         image_layers.push(oci_client::client::ImageLayer::new(
             bytes,
             LOGO_PNG_MEDIA_TYPE.to_string(),
+            None,
+        ));
+    }
+
+    if let Some(bytes) = skill {
+        image_layers.push(oci_client::client::ImageLayer::new(
+            bytes,
+            SKILL_MEDIA_TYPE.to_string(),
             None,
         ));
     }

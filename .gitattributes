@@ -1,0 +1,2 @@
+# OCI fixture blobs are addressed by their SHA-256; keep their bytes exact on every platform.
+tests/fixtures/oci-skill/blobs/** -text
