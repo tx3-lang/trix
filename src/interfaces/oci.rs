@@ -71,9 +71,8 @@ pub fn created_timestamp(published_date: i64) -> Option<String> {
 }
 
 pub fn client_for(registry_url: &str) -> oci_client::Client {
-    let registry_protocol = registry_url.split("://").next().unwrap_or("https");
     let client_config = oci_client::client::ClientConfig {
-        protocol: if registry_protocol == "http" {
+        protocol: if uses_plain_http(registry_url) {
             oci_client::client::ClientProtocol::Http
         } else {
             oci_client::client::ClientProtocol::Https
@@ -83,7 +82,16 @@ pub fn client_for(registry_url: &str) -> oci_client::Client {
     oci_client::Client::new(client_config)
 }
 
-fn registry_host(registry_url: &str) -> &str {
+/// Whether [`client_for`] talks to this registry URL over plain http
+/// (an `http://` scheme); every other URL goes over https.
+pub fn uses_plain_http(registry_url: &str) -> bool {
+    registry_url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme == "http")
+}
+
+/// The `host[:port]` part of a registry URL (the scheme stripped).
+pub fn registry_host(registry_url: &str) -> &str {
     registry_url
         .split_once("://")
         .map(|(_, host)| host)
