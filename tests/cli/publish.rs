@@ -51,3 +51,47 @@ fn credential_is_not_sent_to_another_registry() {
     assert!(!result.combined().contains("s3cret"));
     assert_before_build(&result);
 }
+
+#[test]
+fn credential_is_not_sent_over_plain_http_by_default() {
+    let ctx = project("http://oci.tx3.land");
+    let result = ctx.run_trix_with_env(
+        &["publish"],
+        &[
+            ("TX3_REGISTRY_USERNAME", "alice"),
+            ("TX3_REGISTRY_PASSWORD", "s3cret"),
+        ],
+    );
+    assert_failure_mentioning(
+        &result,
+        "refusing to send the registry credential over plain http",
+    );
+    assert!(
+        result
+            .combined()
+            .contains("TX3_REGISTRY_HOST=http://oci.tx3.land")
+    );
+    assert!(!result.combined().contains("s3cret"));
+    assert_before_build(&result);
+}
+
+#[test]
+fn host_variable_admits_a_local_registry() {
+    let ctx = project("http://localhost:5000");
+    let result = ctx.run_trix_with_env(
+        &["publish"],
+        &[
+            ("TX3_REGISTRY_USERNAME", "alice"),
+            ("TX3_REGISTRY_PASSWORD", "s3cret"),
+            ("TX3_REGISTRY_HOST", "http://localhost:5000"),
+        ],
+    );
+    // The credential check passes, so the run reaches the build, which fails here.
+    assert_failure_mentioning(&result, "tx3c");
+    assert!(
+        !result.combined().contains("refusing"),
+        "{}",
+        result.combined()
+    );
+    assert!(!result.combined().contains("s3cret"));
+}

@@ -152,6 +152,12 @@ elsewhere), publishing fails before anything is built and the credential is
 never sent; set `TX3_REGISTRY_HOST` to push to a local or test registry with
 a credential. An anonymous push goes to any host.
 
+A credential is also sent only over https. A `[registry].url` with an
+`http://` scheme fails before anything is built, unless `TX3_REGISTRY_HOST`
+names that same host with an `http://` scheme (for example
+`TX3_REGISTRY_HOST=http://localhost:5000`), which opts that one registry
+into plain http. A bare `host[:port]` or an `https://` value never allows it.
+
 A registry that refuses the push (401/403) produces an error naming the
 registry host, the two variables and whether a credential was presented.
 The credential is never printed. Pulls (`trix use`) stay anonymous.

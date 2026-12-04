@@ -25,11 +25,14 @@ Registry credentials:
   TX3_REGISTRY_PASSWORD  Password or token for that username.
   TX3_REGISTRY_HOST      Registry host (host[:port]) the credential is for;
                          defaults to the host of https://oci.tx3.land.
+                         Write it as http://host[:port] to allow sending
+                         the credential to that host over plain http.
 
 Set both TX3_REGISTRY_USERNAME and TX3_REGISTRY_PASSWORD to push with
 HTTP basic auth, or neither to push anonymously (local and test
 registries). Setting only one is an error. The credential is sent only
-to TX3_REGISTRY_HOST: a push to any other registry host fails before
+to TX3_REGISTRY_HOST, and only over https unless TX3_REGISTRY_HOST
+names that host with an http:// scheme: any other push fails before
 anything is built. The credential is read from the environment only and
 is never printed.")]
 pub struct Args {}
@@ -59,12 +62,15 @@ struct PushAuth {
     presented: bool,
 }
 
-/// Binds a selected credential to the one registry host it is for:
+/// Binds a selected credential to the one registry it is for:
 /// `credential_host`, or the default registry's host when unset. A
-/// credential is never sent to another host; an anonymous push goes anywhere.
+/// credential is never sent to another host, nor over plain http unless
+/// `credential_host` opts in with an `http://` scheme; an anonymous push
+/// goes anywhere.
 fn bind_push_auth(
     auth: RegistryAuth,
     credential_host: Option<String>,
+    registry_url: &str,
     push_host: &str,
 ) -> miette::Result<PushAuth> {
     if matches!(auth, RegistryAuth::Anonymous) {
@@ -73,13 +79,19 @@ fn bind_push_auth(
             presented: false,
         });
     }
+    let credential_host = credential_host.filter(|h| !h.is_empty());
+    let http_allowed = credential_host.as_deref().is_some_and(oci::uses_plain_http);
     let credential_host = credential_host
-        .filter(|h| !h.is_empty())
         .map(|h| oci::registry_host(&h).trim_end_matches('/').to_string())
         .unwrap_or_else(|| oci::registry_host(DEFAULT_REGISTRY_URL).to_string());
     if !credential_host.eq_ignore_ascii_case(push_host) {
         return Err(miette::miette!(
             "refusing to send the registry credential to {push_host}: {REGISTRY_USERNAME_VAR} and {REGISTRY_PASSWORD_VAR} are for {credential_host}; set {REGISTRY_HOST_VAR}={push_host} if the credential belongs to that registry"
+        ));
+    }
+    if oci::uses_plain_http(registry_url) && !http_allowed {
+        return Err(miette::miette!(
+            "refusing to send the registry credential over plain http to {registry_url}: use an https:// registry url, or set {REGISTRY_HOST_VAR}=http://{push_host} to allow plain http for that registry"
         ));
     }
     Ok(PushAuth {
@@ -88,12 +100,17 @@ fn bind_push_auth(
     })
 }
 
-fn push_auth_from_env(push_host: &str) -> miette::Result<PushAuth> {
+fn push_auth_from_env(registry_url: &str, push_host: &str) -> miette::Result<PushAuth> {
     let auth = select_push_auth(
         std::env::var(REGISTRY_USERNAME_VAR).ok(),
         std::env::var(REGISTRY_PASSWORD_VAR).ok(),
     )?;
-    bind_push_auth(auth, std::env::var(REGISTRY_HOST_VAR).ok(), push_host)
+    bind_push_auth(
+        auth,
+        std::env::var(REGISTRY_HOST_VAR).ok(),
+        registry_url,
+        push_host,
+    )
 }
 
 /// Whether the registry refused the push for lack of (valid) credentials.
@@ -185,7 +202,7 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
     let image_reference = oci::reference_for(&registry_url, &protocol_ref)?;
 
     // Checked before building, so a half-set or misdirected credential fails fast.
-    let push_auth = push_auth_from_env(image_reference.resolve_registry())?;
+    let push_auth = push_auth_from_env(&registry_url, image_reference.resolve_registry())?;
 
     // GitHub-anchored identity: a published protocol MUST declare the repo
     // that owns it as a URL, and that repo's owner segment MUST match
@@ -438,7 +455,13 @@ mod tests {
     }
     #[test]
     fn anonymous_push_goes_to_any_host() {
-        let push = bind_push_auth(RegistryAuth::Anonymous, None, "evil.example").unwrap();
+        let push = bind_push_auth(
+            RegistryAuth::Anonymous,
+            None,
+            "http://evil.example",
+            "evil.example",
+        )
+        .unwrap();
         assert_eq!(
             push,
             PushAuth {
@@ -451,7 +474,7 @@ mod tests {
     #[test]
     fn credential_defaults_to_the_default_registry_host() {
         let basic = || RegistryAuth::Basic("alice".into(), "s3cret".into());
-        let push = bind_push_auth(basic(), None, "oci.tx3.land").unwrap();
+        let push = bind_push_auth(basic(), None, "https://oci.tx3.land", "oci.tx3.land").unwrap();
         assert_eq!(
             push,
             PushAuth {
@@ -460,13 +483,13 @@ mod tests {
             }
         );
         // An empty host variable counts as unset.
-        assert!(bind_push_auth(basic(), some(""), "OCI.tx3.land").is_ok());
+        assert!(bind_push_auth(basic(), some(""), "oci.tx3.land", "OCI.tx3.land").is_ok());
     }
 
     #[test]
     fn credential_is_refused_for_another_host() {
         let basic = RegistryAuth::Basic("alice".into(), "s3cret".into());
-        let msg = bind_push_auth(basic, None, "evil.example")
+        let msg = bind_push_auth(basic, None, "https://evil.example", "evil.example")
             .unwrap_err()
             .to_string();
         assert!(msg.contains("evil.example"), "{msg}");
@@ -480,14 +503,51 @@ mod tests {
     #[test]
     fn host_variable_names_the_credential_host() {
         let basic = || RegistryAuth::Basic("alice".into(), "s3cret".into());
-        for host in ["localhost:5000", "http://localhost:5000/"] {
+        for host in ["localhost:5000", "https://localhost:5000/"] {
             assert!(
-                bind_push_auth(basic(), some(host), "localhost:5000").is_ok(),
+                bind_push_auth(
+                    basic(),
+                    some(host),
+                    "https://localhost:5000",
+                    "localhost:5000"
+                )
+                .is_ok(),
                 "{host}"
             );
         }
-        assert!(bind_push_auth(basic(), some("localhost:5000"), "oci.tx3.land").is_err());
-        assert!(bind_push_auth(basic(), some("localhost:5000"), "localhost:5001").is_err());
+        let to = |url: &str| bind_push_auth(basic(), some("localhost:5000"), url, url);
+        assert!(to("oci.tx3.land").is_err());
+        assert!(to("localhost:5001").is_err());
+    }
+
+    #[test]
+    fn credential_is_refused_over_plain_http_by_default() {
+        let basic = || RegistryAuth::Basic("alice".into(), "s3cret".into());
+        let url = "http://oci.tx3.land";
+        for host in [None, some("oci.tx3.land"), some("https://oci.tx3.land")] {
+            let msg = bind_push_auth(basic(), host.clone(), url, "oci.tx3.land")
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("plain http"), "{host:?}: {msg}");
+            assert!(msg.contains(url), "{msg}");
+            assert!(
+                msg.contains(&format!("{REGISTRY_HOST_VAR}=http://oci.tx3.land")),
+                "{msg}"
+            );
+            assert!(!msg.contains("s3cret"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn http_host_variable_allows_plain_http_to_that_host_only() {
+        let basic = || RegistryAuth::Basic("alice".into(), "s3cret".into());
+        let host = || some("http://localhost:5000");
+        let push = bind_push_auth(basic(), host(), "http://localhost:5000", "localhost:5000");
+        assert!(push.unwrap().presented);
+        // The opt-in also covers https to that host, and never another host.
+        assert!(bind_push_auth(basic(), host(), "localhost:5000", "localhost:5000").is_ok());
+        let other = bind_push_auth(basic(), host(), "http://evil.example", "evil.example");
+        assert!(other.unwrap_err().to_string().contains("evil.example"));
     }
 
     /// A registry stand-in that answers every request 401 with a basic-auth
@@ -540,7 +600,13 @@ mod tests {
             },
         )
         .unwrap();
-        let push = bind_push_auth(auth, Some(host.clone()), reference.resolve_registry()).unwrap();
+        let push = bind_push_auth(
+            auth,
+            Some(registry_url.clone()),
+            &registry_url,
+            reference.resolve_registry(),
+        )
+        .unwrap();
         let layers = vec![oci_client::client::ImageLayer::new(
             b"protocol".to_vec(),
             PROTOCOL_MEDIA_TYPE.to_string(),
