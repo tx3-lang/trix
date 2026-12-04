@@ -591,6 +591,17 @@ mod tests {
     fn push_to_refusing_registry(auth: RegistryAuth) -> (String, Vec<Option<String>>) {
         let (host, seen) = refusing_registry();
         let registry_url = format!("http://{host}");
+        let err = push_with(&registry_url, auth);
+        assert!(err.contains("requires a credential"), "{err}");
+        assert!(err.contains(&host), "{err}");
+        let seen = seen.lock().unwrap().clone();
+        (err, seen)
+    }
+
+    /// Pushes a one-layer image to `registry_url` with `auth` bound to that
+    /// registry; returns the error text.
+    fn push_with(registry_url: &str, auth: RegistryAuth) -> String {
+        let registry_url = registry_url.to_string();
         let reference = oci::reference_for(
             &registry_url,
             &ProtocolRef::Registry {
@@ -619,7 +630,7 @@ mod tests {
         };
         let manifest = oci_client::manifest::OciImageManifest::build(&layers, &config, None);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let err = runtime
+        runtime
             .block_on(push_image(
                 &registry_url,
                 &reference,
@@ -630,11 +641,53 @@ mod tests {
             ))
             .err()
             .expect("the registry refuses every push")
-            .to_string();
-        assert!(err.contains("requires a credential"), "{err}");
-        assert!(err.contains(&host), "{err}");
-        let seen = seen.lock().unwrap().clone();
-        (err, seen)
+            .to_string()
+    }
+
+    /// A listener that records the first bytes of each connection and
+    /// answers plain-http requests 401 with a basic-auth challenge, so a
+    /// client that talks http to it would send the credential next.
+    fn first_bytes_registry() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                log.lock().unwrap().push(buf[..n].to_vec());
+                if buf[..n].is_ascii() {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        (host, seen)
+    }
+
+    #[test]
+    fn credentialed_push_to_an_https_url_speaks_tls() {
+        // An https:// url and a url with no scheme both go over https.
+        for scheme in ["https://", ""] {
+            let (host, seen) = first_bytes_registry();
+            push_with(
+                &format!("{scheme}{host}"),
+                RegistryAuth::Basic("alice".into(), "s3cret".into()),
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert!(!seen.is_empty(), "{scheme}");
+            // 0x16 opens a TLS handshake record; plain http would start "GET".
+            assert!(
+                seen.iter().all(|b| b.first() == Some(&0x16)),
+                "{scheme}: {seen:?}"
+            );
+            let cleartext = String::from_utf8_lossy(&seen.concat()).to_ascii_lowercase();
+            assert!(!cleartext.contains("authorization"), "{scheme}: {seen:?}");
+        }
     }
 
     #[test]
