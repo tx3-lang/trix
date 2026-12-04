@@ -1,4 +1,5 @@
 use crate::config::RootConfig;
+use crate::config::convention::DEFAULT_REGISTRY_URL;
 use crate::interfaces::oci::{
     self, ImageMetadata, LOGO_MAX_BYTES, LOGO_PNG_MEDIA_TYPE, MARKDOWN_MEDIA_TYPE, PNG_MAGIC,
     PROTOCOL_MEDIA_TYPE, SKILL_MEDIA_TYPE, TII_MEDIA_TYPE,
@@ -14,16 +15,23 @@ use oci_client::secrets::RegistryAuth;
 pub const REGISTRY_USERNAME_VAR: &str = "TX3_REGISTRY_USERNAME";
 /// Environment variable holding the registry password or token for `trix publish`.
 pub const REGISTRY_PASSWORD_VAR: &str = "TX3_REGISTRY_PASSWORD";
+/// Environment variable naming the registry host the credential is for.
+pub const REGISTRY_HOST_VAR: &str = "TX3_REGISTRY_HOST";
 
 #[derive(ClapArgs)]
 #[command(after_help = "\
 Registry credentials:
   TX3_REGISTRY_USERNAME  Username to authenticate the push with.
   TX3_REGISTRY_PASSWORD  Password or token for that username.
+  TX3_REGISTRY_HOST      Registry host (host[:port]) the credential is for;
+                         defaults to the host of https://oci.tx3.land.
 
-Set both to push with HTTP basic auth, or neither to push anonymously
-(local and test registries). Setting only one is an error. The
-credential is read from the environment only and is never printed.")]
+Set both TX3_REGISTRY_USERNAME and TX3_REGISTRY_PASSWORD to push with
+HTTP basic auth, or neither to push anonymously (local and test
+registries). Setting only one is an error. The credential is sent only
+to TX3_REGISTRY_HOST: a push to any other registry host fails before
+anything is built. The credential is read from the environment only and
+is never printed.")]
 pub struct Args {}
 
 /// Chooses the push auth from the two credential values: both set → basic
@@ -44,11 +52,48 @@ fn select_push_auth(
     }
 }
 
-fn push_auth_from_env() -> miette::Result<RegistryAuth> {
-    select_push_auth(
+/// The auth a push is made with, and whether it carries a credential.
+#[derive(Debug, PartialEq)]
+struct PushAuth {
+    auth: RegistryAuth,
+    presented: bool,
+}
+
+/// Binds a selected credential to the one registry host it is for:
+/// `credential_host`, or the default registry's host when unset. A
+/// credential is never sent to another host; an anonymous push goes anywhere.
+fn bind_push_auth(
+    auth: RegistryAuth,
+    credential_host: Option<String>,
+    push_host: &str,
+) -> miette::Result<PushAuth> {
+    if matches!(auth, RegistryAuth::Anonymous) {
+        return Ok(PushAuth {
+            auth,
+            presented: false,
+        });
+    }
+    let credential_host = credential_host
+        .filter(|h| !h.is_empty())
+        .map(|h| oci::registry_host(&h).trim_end_matches('/').to_string())
+        .unwrap_or_else(|| oci::registry_host(DEFAULT_REGISTRY_URL).to_string());
+    if !credential_host.eq_ignore_ascii_case(push_host) {
+        return Err(miette::miette!(
+            "refusing to send the registry credential to {push_host}: {REGISTRY_USERNAME_VAR} and {REGISTRY_PASSWORD_VAR} are for {credential_host}; set {REGISTRY_HOST_VAR}={push_host} if the credential belongs to that registry"
+        ));
+    }
+    Ok(PushAuth {
+        auth,
+        presented: true,
+    })
+}
+
+fn push_auth_from_env(push_host: &str) -> miette::Result<PushAuth> {
+    let auth = select_push_auth(
         std::env::var(REGISTRY_USERNAME_VAR).ok(),
         std::env::var(REGISTRY_PASSWORD_VAR).ok(),
-    )
+    )?;
+    bind_push_auth(auth, std::env::var(REGISTRY_HOST_VAR).ok(), push_host)
 }
 
 /// Whether the registry refused the push for lack of (valid) credentials.
@@ -79,6 +124,22 @@ fn push_error(err: OciDistributionError, host: &str, presented: bool) -> miette:
     miette::miette!(
         "registry {host} requires a credential to publish and {presented}; set {REGISTRY_USERNAME_VAR} and {REGISTRY_PASSWORD_VAR} to a credential with push access ({err})"
     )
+}
+
+/// Pushes the image with `push`'s auth; an auth rejection becomes the
+/// diagnostic from [`push_error`], naming the host the push went to.
+async fn push_image(
+    registry_url: &str,
+    reference: &oci_client::Reference,
+    layers: &[oci_client::client::ImageLayer],
+    config: oci_client::client::Config,
+    manifest: oci_client::manifest::OciImageManifest,
+    push: &PushAuth,
+) -> miette::Result<oci_client::client::PushResponse> {
+    oci::client_for(registry_url)
+        .push(reference, layers, config, &push.auth, Some(manifest))
+        .await
+        .map_err(|err| push_error(err, reference.resolve_registry(), push.presented))
 }
 
 fn get_image_url(config: &RootConfig) -> String {
@@ -113,8 +174,18 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
         return Err(miette::miette!("No scope found in trix.toml"));
     };
 
-    // Checked before building, so a half-set credential fails fast.
-    let auth = push_auth_from_env()?;
+    let name = config.protocol.name.clone();
+    let version = config.protocol.version.clone();
+    let registry_url = config.registry_url();
+    let protocol_ref = ProtocolRef::Registry {
+        scope: scope.clone(),
+        name: name.clone(),
+        version: Some(version.clone()),
+    };
+    let image_reference = oci::reference_for(&registry_url, &protocol_ref)?;
+
+    // Checked before building, so a half-set or misdirected credential fails fast.
+    let push_auth = push_auth_from_env(image_reference.resolve_registry())?;
 
     // GitHub-anchored identity: a published protocol MUST declare the repo
     // that owns it as a URL, and that repo's owner segment MUST match
@@ -136,8 +207,6 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
     let repository_short = parsed.short();
     let repository_url = parsed.url();
 
-    let name = config.protocol.name.clone();
-    let version = config.protocol.version.clone();
     let published_date = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -273,27 +342,15 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
         Some(annotations),
     );
 
-    let registry_url = config.registry_url();
-
-    let protocol_ref = ProtocolRef::Registry {
-        scope: scope.clone(),
-        name: name.clone(),
-        version: Some(version.clone()),
-    };
-    let image_reference = oci::reference_for(&registry_url, &protocol_ref)?;
-    let oci_client = oci::client_for(&registry_url);
-
-    let presented = !matches!(auth, RegistryAuth::Anonymous);
-    let digest = oci_client
-        .push(
-            &image_reference,
-            &image_layers,
-            image_config,
-            &auth,
-            Some(image_manifest),
-        )
-        .await
-        .map_err(|err| push_error(err, image_reference.registry(), presented))?;
+    let digest = push_image(
+        &registry_url,
+        &image_reference,
+        &image_layers,
+        image_config,
+        image_manifest,
+        &push_auth,
+    )
+    .await?;
 
     println!("Image pushed successfully!");
     println!("Image URL: {}", get_image_url(config));
@@ -378,5 +435,161 @@ mod tests {
         assert!(!is_auth_rejection(&err));
         let msg = push_error(err, "registry.example", false).to_string();
         assert!(!msg.contains("requires a credential"), "{msg}");
+    }
+    #[test]
+    fn anonymous_push_goes_to_any_host() {
+        let push = bind_push_auth(RegistryAuth::Anonymous, None, "evil.example").unwrap();
+        assert_eq!(
+            push,
+            PushAuth {
+                auth: RegistryAuth::Anonymous,
+                presented: false
+            }
+        );
+    }
+
+    #[test]
+    fn credential_defaults_to_the_default_registry_host() {
+        let basic = || RegistryAuth::Basic("alice".into(), "s3cret".into());
+        let push = bind_push_auth(basic(), None, "oci.tx3.land").unwrap();
+        assert_eq!(
+            push,
+            PushAuth {
+                auth: basic(),
+                presented: true
+            }
+        );
+        // An empty host variable counts as unset.
+        assert!(bind_push_auth(basic(), some(""), "OCI.tx3.land").is_ok());
+    }
+
+    #[test]
+    fn credential_is_refused_for_another_host() {
+        let basic = RegistryAuth::Basic("alice".into(), "s3cret".into());
+        let msg = bind_push_auth(basic, None, "evil.example")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("evil.example"), "{msg}");
+        assert!(msg.contains("oci.tx3.land"), "{msg}");
+        assert!(msg.contains(REGISTRY_USERNAME_VAR), "{msg}");
+        assert!(msg.contains(REGISTRY_PASSWORD_VAR), "{msg}");
+        assert!(msg.contains(REGISTRY_HOST_VAR), "{msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
+    }
+
+    #[test]
+    fn host_variable_names_the_credential_host() {
+        let basic = || RegistryAuth::Basic("alice".into(), "s3cret".into());
+        for host in ["localhost:5000", "http://localhost:5000/"] {
+            assert!(
+                bind_push_auth(basic(), some(host), "localhost:5000").is_ok(),
+                "{host}"
+            );
+        }
+        assert!(bind_push_auth(basic(), some("localhost:5000"), "oci.tx3.land").is_err());
+        assert!(bind_push_auth(basic(), some("localhost:5000"), "localhost:5001").is_err());
+    }
+
+    /// A registry stand-in that answers every request 401 with a basic-auth
+    /// challenge and records each request's `Authorization` header.
+    fn refusing_registry() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut authorization = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        authorization = Some(v.trim().to_string());
+                    }
+                }
+                log.lock().unwrap().push(authorization);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        (host, seen)
+    }
+
+    /// Pushes a one-layer image to [`refusing_registry`] with `auth` bound to
+    /// its host; returns the error text and the recorded headers.
+    fn push_to_refusing_registry(auth: RegistryAuth) -> (String, Vec<Option<String>>) {
+        let (host, seen) = refusing_registry();
+        let registry_url = format!("http://{host}");
+        let reference = oci::reference_for(
+            &registry_url,
+            &ProtocolRef::Registry {
+                scope: "acme".into(),
+                name: "widget".into(),
+                version: Some("0.1.0".into()),
+            },
+        )
+        .unwrap();
+        let push = bind_push_auth(auth, Some(host.clone()), reference.resolve_registry()).unwrap();
+        let layers = vec![oci_client::client::ImageLayer::new(
+            b"protocol".to_vec(),
+            PROTOCOL_MEDIA_TYPE.to_string(),
+            None,
+        )];
+        let config = oci_client::client::Config {
+            data: b"{}".to_vec(),
+            media_type: oci_client::manifest::IMAGE_CONFIG_MEDIA_TYPE.to_string(),
+            annotations: None,
+        };
+        let manifest = oci_client::manifest::OciImageManifest::build(&layers, &config, None);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let err = runtime
+            .block_on(push_image(
+                &registry_url,
+                &reference,
+                &layers,
+                config,
+                manifest,
+                &push,
+            ))
+            .err()
+            .expect("the registry refuses every push")
+            .to_string();
+        assert!(err.contains("requires a credential"), "{err}");
+        assert!(err.contains(&host), "{err}");
+        let seen = seen.lock().unwrap().clone();
+        (err, seen)
+    }
+
+    #[test]
+    fn push_sends_the_bound_credential() {
+        let (err, seen) =
+            push_to_refusing_registry(RegistryAuth::Basic("alice".into(), "s3cret".into()));
+        assert!(err.contains("a credential was presented"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
+        // base64("alice:s3cret"), sent on the requests after the challenge.
+        assert!(
+            seen.iter()
+                .any(|h| h.as_deref() == Some("Basic YWxpY2U6czNjcmV0")),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn anonymous_push_sends_no_credential() {
+        let (err, seen) = push_to_refusing_registry(RegistryAuth::Anonymous);
+        assert!(err.contains("no credential was presented"), "{err}");
+        assert!(seen.iter().all(Option::is_none), "{seen:?}");
+        assert!(!seen.is_empty());
     }
 }

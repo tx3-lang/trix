@@ -145,6 +145,13 @@ a flag or a file:
 - Exactly one set → publishing fails before anything is built, naming both
   variables.
 
+The credential is bound to one registry host: `TX3_REGISTRY_HOST`
+(`host[:port]`), or the host of the default registry (`oci.tx3.land`) when
+unset. If the push would go to any other host (a `[registry].url` that points
+elsewhere), publishing fails before anything is built and the credential is
+never sent; set `TX3_REGISTRY_HOST` to push to a local or test registry with
+a credential. An anonymous push goes to any host.
+
 A registry that refuses the push (401/403) produces an error naming the
 registry host, the two variables and whether a credential was presented.
 The credential is never printed. Pulls (`trix use`) stay anonymous.

@@ -83,7 +83,8 @@ pub fn client_for(registry_url: &str) -> oci_client::Client {
     oci_client::Client::new(client_config)
 }
 
-fn registry_host(registry_url: &str) -> &str {
+/// The `host[:port]` part of a registry URL (the scheme stripped).
+pub fn registry_host(registry_url: &str) -> &str {
     registry_url
         .split_once("://")
         .map(|(_, host)| host)
