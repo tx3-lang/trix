@@ -7,9 +7,79 @@ use crate::interfaces::repository::RepositoryUrl;
 use crate::refs::ProtocolRef;
 use clap::Args as ClapArgs;
 use miette::IntoDiagnostic as _;
+use oci_client::errors::{OciDistributionError, OciErrorCode};
+use oci_client::secrets::RegistryAuth;
+
+/// Environment variable holding the registry username for `trix publish`.
+pub const REGISTRY_USERNAME_VAR: &str = "TX3_REGISTRY_USERNAME";
+/// Environment variable holding the registry password or token for `trix publish`.
+pub const REGISTRY_PASSWORD_VAR: &str = "TX3_REGISTRY_PASSWORD";
 
 #[derive(ClapArgs)]
+#[command(after_help = "\
+Registry credentials:
+  TX3_REGISTRY_USERNAME  Username to authenticate the push with.
+  TX3_REGISTRY_PASSWORD  Password or token for that username.
+
+Set both to push with HTTP basic auth, or neither to push anonymously
+(local and test registries). Setting only one is an error. The
+credential is read from the environment only and is never printed.")]
 pub struct Args {}
+
+/// Chooses the push auth from the two credential values: both set → basic
+/// auth, neither → anonymous, exactly one → an error naming both variables.
+/// An empty value counts as unset.
+fn select_push_auth(
+    username: Option<String>,
+    password: Option<String>,
+) -> miette::Result<RegistryAuth> {
+    let username = username.filter(|v| !v.is_empty());
+    let password = password.filter(|v| !v.is_empty());
+    match (username, password) {
+        (Some(username), Some(password)) => Ok(RegistryAuth::Basic(username, password)),
+        (None, None) => Ok(RegistryAuth::Anonymous),
+        (Some(_), None) | (None, Some(_)) => Err(miette::miette!(
+            "registry credential is incomplete: set both {REGISTRY_USERNAME_VAR} and {REGISTRY_PASSWORD_VAR}, or neither to push anonymously"
+        )),
+    }
+}
+
+fn push_auth_from_env() -> miette::Result<RegistryAuth> {
+    select_push_auth(
+        std::env::var(REGISTRY_USERNAME_VAR).ok(),
+        std::env::var(REGISTRY_PASSWORD_VAR).ok(),
+    )
+}
+
+/// Whether the registry refused the push for lack of (valid) credentials.
+fn is_auth_rejection(err: &OciDistributionError) -> bool {
+    match err {
+        OciDistributionError::UnauthorizedError { .. }
+        | OciDistributionError::AuthenticationFailure(_) => true,
+        OciDistributionError::ServerError { code, .. } => matches!(code, 401 | 403),
+        OciDistributionError::RegistryError { envelope, .. } => envelope
+            .errors
+            .iter()
+            .any(|e| matches!(e.code, OciErrorCode::Unauthorized | OciErrorCode::Denied)),
+        _ => false,
+    }
+}
+
+/// Turns a push failure into a diagnostic; an auth rejection names the
+/// registry host, the credential variables and whether one was presented.
+fn push_error(err: OciDistributionError, host: &str, presented: bool) -> miette::Report {
+    if !is_auth_rejection(&err) {
+        return miette::miette!("{err}");
+    }
+    let presented = if presented {
+        "a credential was presented but the registry rejected it"
+    } else {
+        "no credential was presented"
+    };
+    miette::miette!(
+        "registry {host} requires a credential to publish and {presented}; set {REGISTRY_USERNAME_VAR} and {REGISTRY_PASSWORD_VAR} to a credential with push access ({err})"
+    )
+}
 
 fn get_image_url(config: &RootConfig) -> String {
     let registry_url = config.registry_url();
@@ -42,6 +112,9 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
     let Some(scope) = config.protocol.scope.clone() else {
         return Err(miette::miette!("No scope found in trix.toml"));
     };
+
+    // Checked before building, so a half-set credential fails fast.
+    let auth = push_auth_from_env()?;
 
     // GitHub-anchored identity: a published protocol MUST declare the repo
     // that owns it as a URL, and that repo's owner segment MUST match
@@ -210,20 +283,100 @@ pub async fn run(_args: Args, config: &RootConfig) -> miette::Result<()> {
     let image_reference = oci::reference_for(&registry_url, &protocol_ref)?;
     let oci_client = oci::client_for(&registry_url);
 
+    let presented = !matches!(auth, RegistryAuth::Anonymous);
     let digest = oci_client
         .push(
             &image_reference,
             &image_layers,
             image_config,
-            &oci_client::secrets::RegistryAuth::Anonymous,
+            &auth,
             Some(image_manifest),
         )
         .await
-        .into_diagnostic()?;
+        .map_err(|err| push_error(err, image_reference.registry(), presented))?;
 
     println!("Image pushed successfully!");
     println!("Image URL: {}", get_image_url(config));
     println!("Manifest URL: {}", digest.manifest_url);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn some(v: &str) -> Option<String> {
+        Some(v.to_string())
+    }
+
+    #[test]
+    fn both_values_select_basic_auth() {
+        let auth = select_push_auth(some("alice"), some("s3cret")).unwrap();
+        assert_eq!(auth, RegistryAuth::Basic("alice".into(), "s3cret".into()));
+    }
+
+    #[test]
+    fn neither_value_selects_anonymous() {
+        assert_eq!(
+            select_push_auth(None, None).unwrap(),
+            RegistryAuth::Anonymous
+        );
+        assert_eq!(
+            select_push_auth(some(""), some("")).unwrap(),
+            RegistryAuth::Anonymous
+        );
+    }
+
+    #[test]
+    fn one_value_is_an_error_naming_both_variables() {
+        for (user, pass) in [(some("alice"), None), (None, some("s3cret"))] {
+            let msg = select_push_auth(user, pass).unwrap_err().to_string();
+            assert!(msg.contains(REGISTRY_USERNAME_VAR), "{msg}");
+            assert!(msg.contains(REGISTRY_PASSWORD_VAR), "{msg}");
+            assert!(!msg.contains("s3cret"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn unauthorized_push_names_host_variables_and_presence() {
+        let err = || OciDistributionError::UnauthorizedError {
+            url: "https://registry.example/v2/scope/name/blobs/uploads/".into(),
+        };
+        let anonymous = push_error(err(), "registry.example", false).to_string();
+        assert!(anonymous.contains("requires a credential"), "{anonymous}");
+        assert!(anonymous.contains("registry.example"), "{anonymous}");
+        assert!(anonymous.contains(REGISTRY_USERNAME_VAR), "{anonymous}");
+        assert!(anonymous.contains(REGISTRY_PASSWORD_VAR), "{anonymous}");
+        assert!(
+            anonymous.contains("no credential was presented"),
+            "{anonymous}"
+        );
+
+        let rejected = push_error(err(), "registry.example", true).to_string();
+        assert!(
+            rejected.contains("a credential was presented"),
+            "{rejected}"
+        );
+    }
+
+    #[test]
+    fn server_401_and_403_are_auth_rejections() {
+        for code in [401, 403] {
+            let err = OciDistributionError::ServerError {
+                code,
+                url: "https://registry.example/v2/".into(),
+                message: String::new(),
+            };
+            assert!(is_auth_rejection(&err), "{code}");
+        }
+        let err = OciDistributionError::ServerError {
+            code: 500,
+            url: "https://registry.example/v2/".into(),
+            message: String::new(),
+        };
+        assert!(!is_auth_rejection(&err));
+        let msg = push_error(err, "registry.example", false).to_string();
+        assert!(!msg.contains("requires a credential"), "{msg}");
+    }
 }
