@@ -17,5 +17,7 @@ mod codegen;
 mod init;
 #[path = "cli/interfaces.rs"]
 mod interfaces;
+#[path = "cli/publish.rs"]
+mod publish;
 #[path = "cli/refs.rs"]
 mod refs;

@@ -82,6 +82,9 @@ impl TestContext {
             "TX3_DOLOS_PATH",
             "TX3_CSHELL_PATH",
             "TX3_SKIP_COMPAT_CHECK",
+            "TX3_REGISTRY_USERNAME",
+            "TX3_REGISTRY_PASSWORD",
+            "TX3_REGISTRY_HOST",
         ] {
             cmd.env_remove(var);
         }

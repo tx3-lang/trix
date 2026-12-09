@@ -133,6 +133,35 @@ When publishing a protocol:
   - workspace-only fields appear in a protocol-only TOML
   - required protocol metadata is missing
 
+### Registry credentials
+
+`trix publish` reads the push credential from the environment, never from
+a flag or a file:
+
+- `TX3_REGISTRY_USERNAME` and `TX3_REGISTRY_PASSWORD` both set → the push
+  authenticates with HTTP basic auth.
+- Neither set (or both empty) → the push is anonymous, for local and test
+  registries that accept it.
+- Exactly one set → publishing fails before anything is built, naming both
+  variables.
+
+The credential is bound to one registry host: `TX3_REGISTRY_HOST`
+(`host[:port]`), or the host of the default registry (`oci.tx3.land`) when
+unset. If the push would go to any other host (a `[registry].url` that points
+elsewhere), publishing fails before anything is built and the credential is
+never sent; set `TX3_REGISTRY_HOST` to push to a local or test registry with
+a credential. An anonymous push goes to any host.
+
+A credential is also sent only over https. A `[registry].url` with an
+`http://` scheme fails before anything is built, unless `TX3_REGISTRY_HOST`
+names that same host with an `http://` scheme (for example
+`TX3_REGISTRY_HOST=http://localhost:5000`), which opts that one registry
+into plain http. A bare `host[:port]` or an `https://` value never allows it.
+
+A registry that refuses the push (401/403) produces an error naming the
+registry host, the two variables and whether a credential was presented.
+The credential is never printed. Pulls (`trix use`) stay anonymous.
+
 ---
 
 ## Validation Rules
