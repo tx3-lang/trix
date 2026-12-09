@@ -21,3 +21,5 @@ mod interfaces;
 mod publish;
 #[path = "cli/refs.rs"]
 mod refs;
+#[path = "cli/registry.rs"]
+mod registry;
