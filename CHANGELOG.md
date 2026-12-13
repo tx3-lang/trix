@@ -2,12 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.28.1] - 2026-12-13
+
+### 🚀 Features
+
+- *(publish)* Attach a protocol's consumption skill as an OCI layer (#135)
+- *(publish)* Authenticate pushes with a registry credential from the environment (#136)
+
 ## [0.28.0] - 2026-09-28
 
 ### 🚀 Features
 
 - *(codegen)* Register java client plugin (#133)
 - *(codegen)* Register Swift client plugin (#134)
+
+### 💼 Other
+
+- V0.28.0
 
 ## [0.27.0] - 2026-09-26
 
