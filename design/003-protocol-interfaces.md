@@ -49,9 +49,16 @@ tx_ref       ::= [protocol_ref "::"] TX_NAME  e.g. "transfer",
                                                    "widget::transfer",
                                                    "acme/widget:0.1.0::transfer"
 
-IDENT, SCOPE, NAME, TX_NAME ::= [a-zA-Z_][a-zA-Z0-9_.-]*
-VERSION                     ::= OCI tag (incl. "latest")
+IDENT, TX_NAME ::= [a-zA-Z_][a-zA-Z0-9_.-]*
+SCOPE, NAME    ::= [a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*
+VERSION        ::= [a-zA-Z0-9_][a-zA-Z0-9_.-]*   (OCI tag, incl. "latest", no ":")
 ```
+
+`SCOPE` and `NAME` follow the OCI repository path structure while preserving
+uppercase characters (e.g. GitHub organization names); `oci::reference_for`
+lowercases them when addressing the OCI registry. `VERSION` follows the OCI
+tag character set and never contains `:`, keeping `:` (version) and `::` (tx
+separator) unambiguous.
 
 Disambiguation: a protocol token containing `/` is a `registry_ref`,
 otherwise an `alias`. `::` is the only separator between protocol and tx. A

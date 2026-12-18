@@ -11,8 +11,9 @@
 //!
 //! tx_ref       ::= [protocol_ref "::"] TX_NAME
 //!
-//! IDENT, SCOPE, NAME, TX_NAME ::= [a-zA-Z_][a-zA-Z0-9_.-]*
-//! VERSION                     ::= [a-zA-Z0-9_][a-zA-Z0-9_.-]*   (OCI tag rules)
+//! IDENT, TX_NAME ::= [a-zA-Z_][a-zA-Z0-9_.-]*
+//! SCOPE, NAME    ::= [a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*
+//! VERSION        ::= [a-zA-Z0-9_][a-zA-Z0-9_.-]*   (OCI tag rules, no ':')
 //! ```
 
 use std::fmt;
@@ -45,6 +46,9 @@ pub enum ParseError {
 
     #[error("invalid identifier '{0}': must match [a-zA-Z_][a-zA-Z0-9_.-]*")]
     InvalidIdent(String),
+
+    #[error("invalid OCI name '{0}': must match [a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*")]
+    InvalidOciName(String),
 
     #[error("invalid OCI tag '{0}': must match [a-zA-Z0-9_][a-zA-Z0-9_.-]*")]
     InvalidVersion(String),
@@ -112,10 +116,15 @@ impl ProtocolRef {
         if name.is_empty() {
             return Err(ParseError::EmptyName(s.to_string()));
         }
-        validate_ident(scope)?;
-        validate_ident(name)?;
+        validate_oci_name(scope)?;
+        validate_oci_name(name)?;
 
         if let Some(v) = version {
+            // Parser invariant: version must never contain ':' so that
+            // ':' (version) vs '::' (tx separator in TxRef) stays unambiguous.
+            if v.contains(':') {
+                return Err(ParseError::InvalidVersion(v.to_string()));
+            }
             validate_oci_tag(v)?;
         }
 
@@ -279,6 +288,35 @@ pub fn validate_ident(s: &str) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// Validates a registry `SCOPE` or `NAME` segment against the case-preserving
+/// OCI repository path structure `[a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*`.
+///
+/// Uppercase characters are preserved for GitHub owner/repo identity and
+/// lowercased only when addressing the OCI registry.
+pub fn validate_oci_name(s: &str) -> Result<(), ParseError> {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return Err(ParseError::InvalidOciName(s.to_string()));
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(ParseError::InvalidOciName(s.to_string()));
+    }
+    let mut prev_sep = false;
+    for c in chars {
+        if c.is_ascii_alphanumeric() {
+            prev_sep = false;
+        } else if matches!(c, '.' | '_' | '-') && !prev_sep {
+            prev_sep = true;
+        } else {
+            return Err(ParseError::InvalidOciName(s.to_string()));
+        }
+    }
+    if prev_sep {
+        return Err(ParseError::InvalidOciName(s.to_string()));
+    }
+    Ok(())
+}
+
 fn validate_oci_tag(s: &str) -> Result<(), ParseError> {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
@@ -360,12 +398,111 @@ mod tests {
     }
 
     #[test]
+    fn parses_registry_with_case_preserving_oci_names() {
+        let r = ProtocolRef::parse("Acme/Widget:0.1.0").unwrap();
+        assert_eq!(
+            r,
+            ProtocolRef::Registry {
+                scope: "Acme".into(),
+                name: "Widget".into(),
+                version: Some("0.1.0".into()),
+            }
+        );
+        assert_eq!(r.to_string(), "Acme/Widget:0.1.0");
+
+        let sundae = ProtocolRef::parse("SundaeSwap-finance/sundae-v3:0.1.0").unwrap();
+        assert_eq!(sundae.to_string(), "SundaeSwap-finance/sundae-v3:0.1.0");
+    }
+
+    #[test]
+    fn rejects_invalid_oci_names_in_registry_refs() {
+        for bad in [
+            "_x/y",
+            "x/_y",
+            "-x/y",
+            "x/-y",
+            ".x/y",
+            "x/.y",
+            "x_/y",
+            "x/y_",
+            "x./y",
+            "x/y.",
+            "x-/y",
+            "x/y-",
+            "a..b/c",
+            "a/b..c",
+            "a__b/c",
+            "a--b/c",
+            "a._b/c",
+            "a/b-_c",
+            "acme/widget@0.1.0",
+        ] {
+            assert!(
+                matches!(ProtocolRef::parse(bad), Err(ParseError::InvalidOciName(_))),
+                "expected InvalidOciName for {bad:?}, got {:?}",
+                ProtocolRef::parse(bad)
+            );
+        }
+        assert!(matches!(
+            ProtocolRef::parse_registry("_x/y"),
+            Err(ParseError::InvalidOciName(_))
+        ));
+    }
+
+    #[test]
+    fn keeps_alias_and_tx_name_on_permissive_validate_ident() {
+        assert_eq!(
+            ProtocolRef::parse("_local_alias").unwrap(),
+            ProtocolRef::Alias("_local_alias".into())
+        );
+        assert_eq!(
+            ProtocolRef::parse("a..b").unwrap(),
+            ProtocolRef::Alias("a..b".into())
+        );
+        assert_eq!(
+            TxRef::parse("_local_alias::_my_tx").unwrap(),
+            TxRef {
+                protocol: Some(ProtocolRef::Alias("_local_alias".into())),
+                tx: "_my_tx".into(),
+            }
+        );
+        assert_eq!(
+            TxRef::parse("acme/widget:0.1.0::_my_tx")
+                .unwrap()
+                .to_string(),
+            "acme/widget:0.1.0::_my_tx"
+        );
+    }
+
+    #[test]
+    fn rejects_colon_in_version() {
+        for bad in [
+            "acme/widget:0.1.0:extra",
+            "acme/widget:0.1.0::transfer",
+            "acme/widget:1:2",
+        ] {
+            assert!(
+                matches!(ProtocolRef::parse(bad), Err(ParseError::InvalidVersion(_))),
+                "expected InvalidVersion for {bad:?}, got {:?}",
+                ProtocolRef::parse(bad)
+            );
+        }
+        assert!(matches!(
+            TxRef::parse("acme/widget:0.1.0:extra::transfer"),
+            Err(ParseError::InvalidVersion(_))
+        ));
+    }
+
+    #[test]
     fn display_round_trips() {
         for s in [
             "widget",
             "acme/widget",
             "acme/widget:0.1.0",
             "acme/widget:latest",
+            "Acme/Widget:0.1.0",
+            "a.b_c-d/x_y.z-1:v1.0.0",
+            "0x1/2fast",
         ] {
             let r = ProtocolRef::parse(s).unwrap();
             assert_eq!(r.to_string(), s);
