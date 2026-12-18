@@ -102,7 +102,9 @@ ref    = "acme/widget:0.1.3"   # one canonical ProtocolRef::Registry string
 digest = "sha256:..."          # OCI manifest digest, captured at `trix use`
 ```
 
-The table key (`widget`) is the alias. `ref` must be a registry reference
+The table key (`widget`) is the alias; when `--alias` is omitted on `trix use`,
+it defaults to `NAME` (prefixed with `_` if `NAME` starts with a digit so it
+satisfies `IDENT`). `ref` must be a registry reference
 with a concrete version — alias-only or `latest` refs are rejected on load
 with the same diagnostic the CLI uses. Validation
 (`RootConfig::validate_interfaces`): alias is a valid identifier, alias is

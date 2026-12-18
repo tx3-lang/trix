@@ -47,7 +47,8 @@ pub struct Args {
     #[arg(value_name = "REFERENCE", value_parser = ProtocolRef::parse_registry)]
     pub reference: ProtocolRef,
 
-    /// Local alias for this interface. Defaults to the reference's name.
+    /// Local alias for this interface. Defaults to the reference's name
+    /// (prefixed with `_` if it starts with a digit).
     #[arg(long)]
     pub alias: Option<String>,
 

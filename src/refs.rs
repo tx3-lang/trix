@@ -153,6 +153,20 @@ impl ProtocolRef {
             ProtocolRef::Registry { name, .. } => name,
         }
     }
+
+    /// Default local alias for this reference.
+    ///
+    /// Returns `short_name` unchanged when it is already a valid `IDENT`;
+    /// prefixes `_` when a registry name begins with an ASCII digit (e.g.
+    /// `2fast` → `_2fast`) so the derived alias satisfies `IDENT`.
+    pub fn default_alias(&self) -> String {
+        let short = self.short_name();
+        if validate_ident(short).is_ok() {
+            short.to_string()
+        } else {
+            format!("_{short}")
+        }
+    }
 }
 
 impl fmt::Display for ProtocolRef {
@@ -507,6 +521,32 @@ mod tests {
             let r = ProtocolRef::parse(s).unwrap();
             assert_eq!(r.to_string(), s);
         }
+    }
+
+    #[test]
+    fn default_alias_preserves_valid_ident_and_prefixes_digit_leading_names() {
+        assert_eq!(
+            ProtocolRef::parse("widget").unwrap().default_alias(),
+            "widget"
+        );
+        assert_eq!(
+            ProtocolRef::parse("acme/widget:0.1.0")
+                .unwrap()
+                .default_alias(),
+            "widget"
+        );
+        assert_eq!(
+            ProtocolRef::parse("SundaeSwap-finance/sundae-v3:0.1.0")
+                .unwrap()
+                .default_alias(),
+            "sundae-v3"
+        );
+
+        let digit_leading = ProtocolRef::parse("0x1/2fast:1.0.0").unwrap();
+        let derived = digit_leading.default_alias();
+        assert_eq!(derived, "_2fast");
+        assert!(validate_ident(&derived).is_ok());
+        assert!(TxRef::parse(&format!("{derived}::transfer")).is_ok());
     }
 
     #[test]

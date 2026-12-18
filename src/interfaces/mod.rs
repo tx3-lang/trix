@@ -345,7 +345,7 @@ pub enum TrustPolicy {
 pub struct AddRequest {
     /// As provided by the user; version is optional (defaults to `latest`).
     pub reference: ProtocolRef,
-    /// `None` → derived from the reference's name.
+    /// `None` → derived via `ProtocolRef::default_alias` (prefixing `_` if digit-leading).
     pub alias: Option<String>,
     /// Replace an existing entry with the same alias.
     pub force: bool,
@@ -400,9 +400,7 @@ pub fn add(config: &RootConfig, req: AddRequest) -> Result<AddOutcome> {
         TrustPolicy::Insecure | TrustPolicy::Default => {}
     }
 
-    let alias = req
-        .alias
-        .unwrap_or_else(|| pinned_ref.short_name().to_string());
+    let alias = req.alias.unwrap_or_else(|| pinned_ref.default_alias());
 
     let replaced = config.interfaces.contains_key(&alias);
     if replaced && !req.force {

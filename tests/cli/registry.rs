@@ -147,3 +147,46 @@ fn use_addresses_registry_repo_path_in_lowercase() {
     );
     ctx.assert_file_exists(".tx3/tii/SundaeSwap-finance/sundae-v3/0.1.0/main.tii");
 }
+
+#[test]
+fn use_derives_valid_default_alias_for_digit_leading_name() {
+    let ctx = TestContext::new();
+    assert_success(&ctx.run_trix(&["init", "--yes"]));
+
+    let image = StubProtocolImage {
+        repo: "acme/2fast".to_string(),
+        tag: "1.0.0".to_string(),
+        metadata: image_metadata("acme", "2fast", "1.0.0"),
+        layers: protocol_layers(false),
+    };
+    let stub = OciRegistryStub::serve(image.routes());
+    ctx.set_registry_url(&stub.url());
+
+    // Explicit invalid alias is still rejected.
+    let bad = ctx.run_trix(&["use", "acme/2fast:1.0.0", "--alias", "2fast"]);
+    assert_failure_mentioning(&bad, "not a valid identifier");
+
+    // Default alias derives a valid IDENT (`_2fast`) and pins cleanly.
+    let result = ctx.run_trix(&["use", "acme/2fast:1.0.0"]);
+    assert_success(&result);
+
+    ctx.assert_file_exists(".tx3/tii/acme/2fast/1.0.0/main.tii");
+
+    let config = ctx.load_trix_config();
+    let entry = config
+        .interfaces
+        .get("_2fast")
+        .expect("digit-leading name should derive default alias '_2fast'");
+    assert_eq!(entry.reference.to_string(), "acme/2fast:1.0.0");
+    trix::interfaces::validate(&config).expect("pinned interface should validate");
+
+    let tx_ref = trix::refs::TxRef::parse("_2fast::widget_transfer").unwrap();
+    let (resolved, tx) = trix::interfaces::Resolver::new(&config)
+        .resolve_tx(&tx_ref)
+        .expect("derived default alias should resolve tx refs");
+    assert_eq!(tx, "widget_transfer");
+    assert!(matches!(
+        resolved,
+        trix::interfaces::ResolvedProtocol::Interface(e) if e.alias == "_2fast"
+    ));
+}
